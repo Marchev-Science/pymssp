@@ -54,29 +54,137 @@ pymssp/
 
 ---
 
-## Installation
+## Environment Setup
 
-Requires **Python 3.12** and [pipenv](https://pipenv.pypa.io/).
+### Prerequisites
+
+| Requirement | Version | Check |
+|---|---|---|
+| Python | 3.12 | `python --version` |
+| pipenv | any | `pipenv --version` |
+| CUDA toolkit *(optional, for GPU)* | 12.1 | `nvcc --version` |
+
+**Install Python 3.12** if needed:
+- Linux: `sudo apt install python3.12` or use [pyenv](https://github.com/pyenv/pyenv)
+- macOS: `brew install python@3.12`
+- Windows: download from [python.org](https://www.python.org/downloads/)
+
+**Install pipenv** if needed:
+```bash
+pip install pipenv
+```
+
+---
+
+### Step 1 — Clone the repository
 
 ```bash
-# 1. Clone the repository
 git clone https://github.com/Marchev-Science/pymssp.git
 cd pymssp
+```
 
-# 2. Create and activate the virtual environment
-pipenv shell
+---
 
-# 3. Install dependencies
+### Step 2 — Create the virtual environment
+
+```bash
+pipenv --python 3.12
+```
+
+This creates a dedicated virtualenv named `pymssp` (or similar) under pipenv's managed directory. It will not affect your system Python.
+
+---
+
+### Step 3 — Install all dependencies
+
+```bash
 pipenv install
 ```
 
-GPU acceleration requires a CUDA 12.1-compatible environment; the `Pipfile` pulls the matching PyTorch wheel automatically.
+This installs:
 
-After installation, restart your IDE / Jupyter kernel and select the new virtual environment when prompted for a kernel.
+| Package | Purpose |
+|---|---|
+| `torch` | All tensor operations and GPU acceleration (CUDA 12.1 wheel) |
+| `numpy` | Array utilities |
+| `pandas` | DataFrame support for input data |
+| `scikit-learn` | Used in example notebooks |
+| `matplotlib` | Model graph visualisation |
+| `networkx` | Graph construction for `plot_graph` |
+| `psutil` | RAM introspection for memory-safe batch sizing |
+| `ipykernel` *(dev)* | Jupyter kernel registration |
+
+> **GPU note:** the `Pipfile` pulls the PyTorch wheel from the official CUDA 12.1 index automatically. No separate `pip install torch` is needed. If you have a different CUDA version, edit the `index` in `Pipfile` before running `pipenv install`.
+
+---
+
+### Step 4 — Activate the environment
+
+```bash
+pipenv shell
+```
+
+Your prompt will change to show the environment name. All `python` and `jupyter` commands now run inside the virtualenv.
+
+To leave the environment:
+```bash
+exit
+```
+
+---
+
+### Step 5 — Register the kernel for Jupyter (optional)
+
+If you use Jupyter Notebook or JupyterLab, register the environment as a kernel so notebooks can select it:
+
+```bash
+python -m ipykernel install --user --name pymssp --display-name "Python (pymssp)"
+```
+
+Then restart your IDE or Jupyter server. When opening a notebook, select **Python (pymssp)** as the kernel.
 
 ![Environment selection](env.png)
 
-> **Tip:** `pipenv --venv` prints the path to the environment if your IDE needs it.
+---
+
+### Step 6 — Verify the installation
+
+Run this from the repository root to confirm everything works:
+
+```bash
+python -c "
+from src.mssp import MSSP
+import torch
+
+X = torch.rand(200, 4) + 0.1   # positive values required for pow_cross
+y = 2 * X[:, 0] + X[:, 1] ** 2
+
+model = MSSP(n_best=10, epochs=2, random_seed=0)
+model.fit(X, y)
+mse, cv = model.evaluate(X, y)
+print(f'OK — MSE: {mse:.4f}')
+"
+```
+
+Expected output (values will vary):
+```
+loss (mse): ... epoch: 0 , time: ...s
+loss (mse): ... epoch: 1 , time: ...s
+Best loss: ... after training for 1 epochs
+OK — MSE: ...
+```
+
+---
+
+### Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| `ModuleNotFoundError: No module named 'src'` | Run Python from the **repository root**, not from inside `src/` |
+| `pipenv: command not found` | Run `pip install pipenv` then retry |
+| `python3.12: command not found` | Install Python 3.12 or use `pipenv --python /path/to/python3.12` |
+| CUDA out of memory | Reduce `n_best`, or pass smaller batches; the solver manages VRAM automatically but very large feature sets may still OOM |
+| Notebook shows wrong kernel | Repeat Step 5 and restart the Jupyter server |
 
 ---
 
