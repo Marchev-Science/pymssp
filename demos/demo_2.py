@@ -85,6 +85,140 @@ def fit_all_pairs_vectorized_incremental(X: torch.Tensor, y: torch.Tensor) -> to
     return betas.solution.cpu()
 
 
+def _gpu_pred_batch_rows(width: int, element_size: int, memory_fraction: float) -> int:
+    """Max host rows per predict/eval chunk; sized against the (rows, width) buffers.
+
+    The hot loop holds a handful of (rows, width) tensors on device
+    (gathered columns, the prediction buffer, the abs-error buffer), so the
+    per-row cost is ~4 * width elements. This bounds VRAM instead of letting
+    the full (n, c) matrix materialize at once.
+    """
+    free, _ = torch.cuda.mem_get_info()
+    max_bytes = int(free * memory_fraction)
+    # return max(1, max_bytes // (4 * width * element_size))
+    # return int(max(1, max_bytes // (2.5 * width * element_size)))
+    return 3_000_000
+
+
+def accumulate_pair_errors_incremental(
+    X: torch.Tensor,
+    y: torch.Tensor,
+    coefs: torch.Tensor,
+    pairs: torch.Tensor,
+    cuda_device: torch.device,
+    memory_fraction: float = 0.9,
+) -> torch.Tensor:
+    """Accumulate per-pair MAE over row batches while X and y stay on CPU.
+
+    Returns errors of shape (c,) without ever materializing the full
+    (n, c) prediction matrix.
+    """
+    if X.device.type != "cpu" or y.device.type != "cpu":
+        raise ValueError("accumulate_pair_errors_incremental expects X and y on CPU")
+
+    n = X.shape[0]
+    c = pairs.shape[0]
+
+    coefs = coefs.to(cuda_device)
+    i, j = pairs[:, 0], pairs[:, 1]
+    b0 = coefs[:, 0].unsqueeze(0)
+    b1 = coefs[:, 1].unsqueeze(0)
+    b2 = coefs[:, 2].unsqueeze(0)
+
+    abs_err_sum = torch.zeros((c,), dtype=X.dtype, device=cuda_device)
+
+    element_size = X.element_size()
+    start = 0
+    while start < n:
+        print('errors', start)
+        batch_rows = min(_gpu_pred_batch_rows(c, element_size, memory_fraction), n - start)
+        end = start + batch_rows
+        Xb = X[start:end].to(cuda_device, non_blocking=True)
+        yb = y[start:end].to(cuda_device, non_blocking=True)
+        preds = b0 + Xb[:, i] * b1 + Xb[:, j] * b2
+        abs_err_sum += (preds - yb.unsqueeze(1)).abs().sum(dim=0)
+        start = end
+        torch.cuda.empty_cache()
+
+    return abs_err_sum / n
+
+
+def predict_pairs_incremental(
+    X: torch.Tensor,
+    coefs: torch.Tensor,
+    pairs: torch.Tensor,
+    cuda_device: torch.device,
+    memory_fraction: float = 0.9,
+) -> torch.Tensor:
+    """Predict only the given pairs over row batches, returning an (n, k) CPU tensor.
+
+    With k = top_k this keeps the emitted matrix small (n * k) instead of the
+    full n * c, so the output dimension is preserved for the next epoch while
+    memory stays bounded.
+    """
+    if X.device.type != "cpu":
+        raise ValueError("predict_pairs_incremental expects X on CPU")
+
+    n = X.shape[0]
+    k = pairs.shape[0]
+
+    coefs = coefs.to(cuda_device)
+    i, j = pairs[:, 0], pairs[:, 1]
+    b0 = coefs[:, 0].unsqueeze(0)
+    b1 = coefs[:, 1].unsqueeze(0)
+    b2 = coefs[:, 2].unsqueeze(0)
+
+    out = torch.empty((n, k), dtype=X.dtype)  # stays on CPU
+
+    element_size = X.element_size()
+    start = 0
+    while start < n:
+        batch_rows = min(_gpu_pred_batch_rows(k, element_size, memory_fraction), n - start)
+        end = start + batch_rows
+        Xb = X[start:end].to(cuda_device, non_blocking=True)
+        preds = b0 + Xb[:, i] * b1 + Xb[:, j] * b2
+        out[start:end] = preds.cpu()
+        start = end
+        torch.cuda.empty_cache()
+
+    return out
+
+
+def epoch_incremental(
+    X: torch.Tensor,
+    y: torch.Tensor,
+    top_k: int = 100,
+    cuda_device: torch.device = "cuda",
+) -> torch.Tensor:
+    """Fully incremental epoch: gram -> per-pair MAE -> top-k predict.
+
+    Complexity moves from O(n * c) resident memory to O(batch * c) plus a
+    final O(n * top_k) emit, so VRAM/RAM no longer explode with n or p.
+    """
+    # Pass 1: accumulate the Gram and solve every pairwise model (c, 3) on CPU.
+    coef = fit_all_pairs_vectorized_incremental(X, y)
+
+    pairs = torch.tensor(
+        list(combinations(range(X.shape[1]), 2)),
+        dtype=torch.long,
+        device=cuda_device,
+    )
+    print('daee')
+
+    # Pass 2: accumulate MAE per pair without materializing (n, c).
+    errors = accumulate_pair_errors_incremental(X, y, coef, pairs, cuda_device)
+
+    order = torch.argsort(errors)
+    top = order[:top_k]
+
+    print(f"best MAE: {errors[top[0]].item():.6f}", flush=True)
+
+    # Pass 3: predict only the top-k columns -> (n, top_k) on CPU.
+    coef_top = coef.to(cuda_device)[top]
+    pairs_top = pairs[top]
+    return predict_pairs_incremental(X, coef_top, pairs_top, cuda_device)
+
+
 def fit_all_pairs_vectorized(
     X: torch.Tensor,
     y: torch.Tensor,
@@ -264,7 +398,13 @@ def epoch(
     X: torch.Tensor,
     y: torch.Tensor,
     vectorized=False,
+    incremental=False,
+    top_k=100,
 ):
+
+    if incremental:
+        # X and y live on CPU; gram/predict stream through CUDA in batches.
+        return epoch_incremental(X, y, top_k=top_k)
 
     if vectorized:
 
@@ -317,6 +457,8 @@ def worker_process(
     runs,
     start_event,
     done_event,
+    incremental=False,
+    dataset_size=100_000,
 ):
     """
     Process 1.
@@ -339,16 +481,12 @@ def worker_process(
     # Experiment begins here
     # --------------------------------------------------------
 
-    X = torch.randn(
-        100_000,
-        100,
-        device=device,
-    )
+    # Incremental mode keeps X/y in RAM and streams batches through CUDA,
+    # so it must allocate on CPU regardless of the compute device.
+    alloc_device = "cpu" if incremental else device
 
-    y = torch.randn(
-        100_000,
-        device=device,
-    )
+    X = torch.randn(dataset_size, 100, device=alloc_device)
+    y = torch.randn(dataset_size, device=alloc_device)
 
     for _ in range(runs):
 
@@ -356,6 +494,7 @@ def worker_process(
             X,
             y,
             vectorized=vectorized,
+            incremental=incremental,
         )
 
     # --------------------------------------------------------
@@ -366,7 +505,7 @@ def worker_process(
     # includes all GPU work.
     # --------------------------------------------------------
 
-    if X.is_cuda:
+    if X.is_cuda or (incremental and torch.cuda.is_available()):
         torch.cuda.synchronize()
 
     # Tell parent/monitor that computation is complete.
@@ -598,6 +737,8 @@ def run_experiment(
     vectorized=True,
     runs=5,
     monitor_interval=0.01,
+    incremental=False,
+    dataset_size=100_000,
 ):
     """
     Returns:
@@ -680,6 +821,8 @@ def run_experiment(
             runs,
             start_event,
             done_event,
+            incremental,
+            dataset_size,
         ),
         name="symbolic-model-worker",
     )
@@ -785,10 +928,13 @@ if __name__ == "__main__":
     # )
 
     report = run_experiment(
-        device='cpu',
+        device='GPU',
         vectorized=False,
         runs=5,
         monitor_interval=0.01,
+        incremental=True,
+        # dataset_size=18790481
+        dataset_size=10_000_000
     )
 
     print()
