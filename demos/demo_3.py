@@ -35,21 +35,43 @@ except ImportError:
 # ============================================================
 
 
+# Sufficient statistics accumulate in float64. They are all O(p^2) or smaller
+# -- G is (p, p) -- so the width costs ~80 KB total, while the data itself and
+# every GEMM stay in float32.
+_ACC_DTYPE = torch.float64
+
+# Rows per reduction block inside a resident chunk. sgemm sums its k dimension
+# in float32, so this bounds how many terms land in one float32 accumulator.
+# Independent of the transfer chunk, which is sized for PCIe, not precision.
+_GEMM_BLOCK_ROWS = 1 << 19  # 524,288
+
+# Byte budget for the one (block, k) prediction slab the resident emit holds.
+# Nothing crosses a device boundary there, so this bounds a single temporary
+# rather than a transfer -- it only needs to be small next to X, not tuned.
+_EMIT_BLOCK_BYTES = 256 << 20  # 256 MiB
+
+
 def _gpu_gram_batch_rows(p: int, element_size: int, memory_fraction: float) -> int:
     """Max host rows to copy per chunk, budgeted against free VRAM.
 
     The only row-proportional allocations in the accumulation loop are Xb
     (rows, p) and yb (rows,); G, g, sx, sy, syy and both GEMM outputs are
-    O(p^2) or smaller and do not scale with the chunk. The true cost is
-    therefore (p + 1) elements per row -- the 3 * p this used to charge
-    over-budgeted by ~3x. 2 * p keeps roughly half the span as headroom for
-    cuBLAS workspace and allocator fragmentation, which costs nothing:
-    throughput is flat across chunk size because the loop is bound by PCIe
-    bandwidth, not by how much of the card a chunk occupies.
+    O(p^2) or smaller and do not scale with the chunk. So (p + 1) elements
+    per row is the actual cost, and memory_fraction alone carries the safety
+    margin. Charging a multiple of p on top -- this once used 3 * p -- just
+    double-discounts the same headroom and silently caps the chunk at a third
+    of what the stated fraction allows.
     """
     free, _ = torch.cuda.mem_get_info()
     max_bytes = int(free * memory_fraction)
-    return max(1, max_bytes // (2 * p * element_size))
+    # The blocked reduction inside a chunk hands cuBLAS a transposed view, and
+    # it materializes a couple of (_GEMM_BLOCK_ROWS, p) operands to do it.
+    # That cost is fixed rather than per-row, so reserve it off the top --
+    # folding it into the per-row divisor would scale it with the chunk and
+    # silently shrink the transfer. Without this the chunk claimed the whole
+    # budget and the real high-water mark landed at 98% of free VRAM.
+    max_bytes -= 2 * _GEMM_BLOCK_ROWS * p * element_size
+    return max(1, max_bytes // ((p + 1) * element_size))
 
 
 def incremental_gram_host_to_cuda(
@@ -63,16 +85,32 @@ def incremental_gram_host_to_cuda(
     syy = sum(y^2) is the one statistic demo_2 did not need. It costs a
     single scalar and is what makes the MSE of every pair computable
     without ever touching the data again.
+
+    Two block sizes, deliberately decoupled:
+
+      * the TRANSFER chunk fills ~memory_fraction of free VRAM, because the
+        cost that matters there is PCIe round trips;
+      * the ACCUMULATION block (_GEMM_BLOCK_ROWS) is small, because sgemm
+        sums its k dimension in float32 internally. Over ~12M rows the
+        diagonal of G reaches ~1e7, where the float32 ULP is ~1, so a
+        single monolithic GEMM loses most of its significant digits --
+        measured 9.9e-3 relative error, and enough to make the CPU and CUDA
+        grams disagree by 2%.
+
+    Casting the GEMM *output* to float64 cannot undo that; the damage is
+    inside the reduction. Blocking the reduction and accumulating the
+    partials in float64 fixes it (~1.7e-5), costs no extra memory (the
+    sub-blocks are views of a chunk already resident on the device) and no
+    extra transfer, so the VRAM budget above is untouched.
     """
     if X.device.type != "cpu" or y.device.type != "cpu":
         raise ValueError("incremental_gram_host_to_cuda expects X and y on CPU")
     n, p = X.shape[0], X.shape[1]
-    dtype = X.dtype
-    G = torch.zeros((p, p), dtype=dtype, device=cuda_device)
-    g = torch.zeros((p,), dtype=dtype, device=cuda_device)
-    sx = torch.zeros((p,), dtype=dtype, device=cuda_device)
-    sy = torch.zeros((), dtype=dtype, device=cuda_device)
-    syy = torch.zeros((), dtype=dtype, device=cuda_device)
+    G = torch.zeros((p, p), dtype=_ACC_DTYPE, device=cuda_device)
+    g = torch.zeros((p,), dtype=_ACC_DTYPE, device=cuda_device)
+    sx = torch.zeros((p,), dtype=_ACC_DTYPE, device=cuda_device)
+    sy = torch.zeros((), dtype=_ACC_DTYPE, device=cuda_device)
+    syy = torch.zeros((), dtype=_ACC_DTYPE, device=cuda_device)
     element_size = X.element_size()
     start = 0
     while start < n:
@@ -82,11 +120,14 @@ def incremental_gram_host_to_cuda(
         print(start, end)
         Xb = X[start:end].to(cuda_device, non_blocking=True)
         yb = y[start:end].to(cuda_device, non_blocking=True)
-        G += Xb.T @ Xb
-        g += Xb.T @ yb
-        sx += Xb.sum(dim=0)
-        sy += yb.sum()
-        syy += yb.dot(yb)
+        for bs in range(0, Xb.shape[0], _GEMM_BLOCK_ROWS):
+            Xs = Xb[bs:bs + _GEMM_BLOCK_ROWS]
+            ys = yb[bs:bs + _GEMM_BLOCK_ROWS]
+            G += (Xs.T @ Xs).to(_ACC_DTYPE)
+            g += (Xs.T @ ys).to(_ACC_DTYPE)
+            sx += Xs.sum(dim=0, dtype=_ACC_DTYPE)
+            sy += ys.sum(dtype=_ACC_DTYPE)
+            syy += (ys * ys).sum(dtype=_ACC_DTYPE)
         start = end
         # Drop the references BEFORE emptying the cache. empty_cache() only
         # releases blocks the allocator considers unused, so with Xb and yb
@@ -189,8 +230,11 @@ def fit_all_pairs_vectorized_incremental(
         device=cuda_device,
     )
 
+    # Keep the normal equations in the accumulator's width: the statistics
+    # were gathered in float64 precisely so the solve and the MSE reduction
+    # could use it. Narrowing to X.dtype here would throw that away.
     A, b = build_pair_systems(
-        G, g, sx, sy, X.shape[0], pairs, X.dtype, cuda_device
+        G, g, sx, sy, X.shape[0], pairs, _ACC_DTYPE, cuda_device
     )
 
     betas = torch.linalg.lstsq(A, b)
@@ -212,19 +256,23 @@ def _gpu_pred_batch_rows(
     prediction buffer is k wide. Charging only k under-counts Xb by a factor
     of p/k, which blows up exactly when top_k is doing its job and k << p.
 
-    The GEMM form of the predict step holds just those two buffers, so (p + k)
-    is the true per-row cost; the 2k charged here is margin for cuBLAS
-    workspace and allocator fragmentation. The gather form this replaced kept
-    ~4 k-wide temporaries live instead.
+    The GEMM form of the predict step holds exactly those two buffers, so
+    (p + k) is the whole per-row cost and memory_fraction alone carries the
+    safety margin. The gather form this replaced kept ~4 k-wide temporaries
+    live instead.
 
-    host_budget_bytes caps any staging buffer the D2H copy needs when the
-    destination view is strided (k < p), so the predict pass adds a bounded
-    slice of RAM on top of X rather than an unbounded one.
+    The host cap only applies when k < p. There the destination view
+    X[start:end, :k] is strided, so the D2H copy needs a contiguous staging
+    buffer and that buffer is worth bounding -- this path exists to run with
+    X already filling most of RAM. At k == p the destination is contiguous
+    and copy_ lands directly in X's storage, so there is no host allocation
+    to cap and the device budget is free to bind.
     """
     free, _ = torch.cuda.mem_get_info()
-    device_rows = int(free * memory_fraction) // ((p + 2 * k) * element_size)
-    host_rows = host_budget_bytes // (k * element_size)
-    return max(1, min(device_rows, host_rows))
+    device_rows = int(free * memory_fraction) // ((p + k) * element_size)
+    if k == p:
+        return max(1, device_rows)
+    return max(1, min(device_rows, host_budget_bytes // (k * element_size)))
 
 
 def predict_pairs_incremental(
@@ -274,7 +322,11 @@ def predict_pairs_incremental(
             "the emitted matrix would not fit inside X"
         )
 
-    coefs = coefs.to(cuda_device)
+    # The fit carries coefficients in float64; narrow them here so the GEMM
+    # runs at X's width. The emit is bandwidth-bound and its result is stored
+    # back into a float32 X, so float64 arithmetic would cost throughput for
+    # precision that the destination cannot hold.
+    coefs = coefs.to(cuda_device, dtype=X.dtype)
     i, j = pairs[:, 0], pairs[:, 1]
 
     b0 = coefs[:, 0].unsqueeze(0)
@@ -375,19 +427,58 @@ def apply_vectorized_coefficients(
     coefs: torch.Tensor,
     pairs: torch.Tensor,
 ) -> torch.Tensor:
-    """Materialize predictions for the given pairs only -> (n, len(pairs))."""
+    """Overwrite X's leading k columns with the top-k predictions, in place.
 
+    Returns an (n, k) view of X, on whatever device X already lives on.
+
+    The expression this replaced,
+
+        b0 + X[:, i] * b1 + X[:, j] * b2
+
+    allocated a fresh (n, k) buffer for each gather, each product and each
+    sum -- measured 3.0x X at the peak, which is what put an 18M-row CPU
+    epoch at ~27 GiB against 15 GiB of RAM. Every other step of that epoch
+    is O(p^2) and indifferent to n; this one line was the whole explosion.
+
+    Two changes, both borrowed from predict_pairs_incremental:
+
+      * each output column reads exactly two inputs, so the emit is a sparse
+        linear map and collapses to one GEMM against a dense (p, k) weight
+        matrix -- no gathered temporaries at all;
+      * rows are processed in blocks and written back into X, so the only
+        buffer that exists is one (block, k) prediction slab.
+
+    Unlike the incremental path there is no host/device boundary here, so
+    the blocking is purely to bound that slab -- nothing is being streamed.
+    """
+    n, p = X.shape
+    k = pairs.shape[0]
+    if k > p:
+        raise ValueError(
+            f"in-place emit needs k <= p, got k={k}, p={p}; "
+            "the emitted matrix would not fit inside X"
+        )
+
+    pairs = pairs.to(X.device)
+    coefs = coefs.to(device=X.device, dtype=X.dtype)
     i, j = pairs[:, 0], pairs[:, 1]
 
-    b0 = coefs[:, 0]
-    b1 = coefs[:, 1]
-    b2 = coefs[:, 2]
+    b0 = coefs[:, 0].unsqueeze(0)
+    cols = torch.arange(k, device=X.device)
+    W = torch.zeros((p, k), dtype=X.dtype, device=X.device)
+    W[i, cols] = coefs[:, 1]
+    W[j, cols] = coefs[:, 2]
 
-    return (
-        b0.unsqueeze(0)
-        + X[:, i] * b1.unsqueeze(0)
-        + X[:, j] * b2.unsqueeze(0)
-    )
+    block = max(1, _EMIT_BLOCK_BYTES // (k * X.element_size()))
+    for start in range(0, n, block):
+        end = min(start + block, n)
+        # addmm reads the whole block into its own output before copy_ writes
+        # any of it back, and no later block reads rows below `end`, so the
+        # overwrite cannot corrupt a row that is still needed.
+        preds = torch.addmm(b0, X[start:end], W)
+        X[start:end, :k].copy_(preds)
+
+    return X[:, :k]
 
 
 def fit_ols_pairwise(
@@ -575,7 +666,7 @@ def worker_process(
     # so it must allocate on CPU regardless of the compute device.
     alloc_device = "cpu" if incremental else device
 
-    X = torch.randn(dataset_size, 100, device=alloc_device)
+    X = torch.randn(dataset_size, 300, device=alloc_device)
     y = torch.randn(dataset_size, device=alloc_device)
 
     for _ in range(runs):
@@ -1018,15 +1109,15 @@ if __name__ == "__main__":
     # )
 
     report = run_experiment(
-        device='cuda',
-        # device='cpu',
+        # device='cuda',
+        device='cpu',
         vectorized=True,
         runs=10,
         monitor_interval=0.01,
-        incremental=True,
+        # incremental=True,
         # dataset_size=100_000
         # dataset_size=1_000_000
-        dataset_size=18_000_000
+        dataset_size=5_000_000
     )
 
     print()
