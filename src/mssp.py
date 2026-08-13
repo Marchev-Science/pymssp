@@ -64,7 +64,7 @@ class MSSP(MSSPPlot):
         return X, X_valid
 
 
-    def _on_epoch_end(self, mask, ep, pow_cross):
+    def _on_epoch_end(self, mask, ep, pow_cross, shift=None):
         msg = {
             'mask': mask.clone().cpu(),
             'epoch': ep,
@@ -74,15 +74,39 @@ class MSSP(MSSPPlot):
             'j': self.ols.j[mask].clone().cpu(),
             'type': 'pow_cross_selection' if pow_cross else 'lin_cross_selection',
         }
+        if shift is not None:
+            msg['shift'] = shift.clone().cpu()
 
         self.register(msg)
 
 
+    def _log_shift(self, X, X_valid=None):
+        '''
+        Per-column additive shift so log(X + shift) never sees a non-positive
+        value. Zero wherever a column is already positive, so genuine
+        positive features are fit unshifted -- shifting them would distort a
+        real power law. Needed because X here isn't guaranteed positive: it's
+        either raw Primitives output (sin, signed-slope linear fits, ...) or,
+        from epoch 1 on, the previous epoch's linear-family predictions,
+        which carry no sign guarantee either.
+        '''
+        if X_valid is not None:
+            col_min = torch.min(X.min(dim=0)[0], X_valid.min(dim=0)[0])
+            col_max = torch.max(X.max(dim=0)[0], X_valid.max(dim=0)[0])
+        else:
+            col_min = X.min(dim=0)[0]
+            col_max = X.max(dim=0)[0]
+        pad = ((col_max - col_min) * 1e-3).clamp_min(1e-6)
+        return torch.where(col_min > 0, torch.zeros_like(col_min), pad - col_min)
+
+
     def _fit(self, X, y, X_valid, y_valid, ep, pow_cross=False, is_cv_fold=False, mask=None):
+        shift = None
         if pow_cross:
-            X = torch.log(X)
+            shift = self._log_shift(X, X_valid)
+            X = torch.log(X + shift)
             if X_valid is not None:
-                X_valid = torch.log(X_valid)
+                X_valid = torch.log(X_valid + shift)
             if is_cv_fold:
                 y = torch.log(y)
                 y_valid = torch.log(y_valid)
@@ -98,14 +122,14 @@ class MSSP(MSSPPlot):
             mask = self._get_index_mask(scores[self.loss_fn])
 
         '''
-        Mask is an integer mask. After prediction, only get the relevant columns.
+        Mask is an integer mask. Passed straight into predict() so only the
+        surviving columns are ever computed, instead of materializing all C
+        pairs and discarding most of them.
         '''
-        X = self.ols.predict(X)
-        X = X[:, mask]
+        X = self.ols.predict(X, mask=mask)
 
         if X_valid is not None:
-            X_valid = self.ols.predict(X_valid)
-            X_valid = X_valid[:, mask]
+            X_valid = self.ols.predict(X_valid, mask=mask)
 
         if pow_cross:
             X = torch.exp(X)
@@ -120,7 +144,7 @@ class MSSP(MSSPPlot):
         If is a cv fold, all the scores are required + no _on_epoch_end
         '''
         if not is_cv_fold:
-            self._on_epoch_end(mask, ep, pow_cross)
+            self._on_epoch_end(mask, ep, pow_cross, shift)
             scores = scores[mask]
 
         return X, X_valid, scores

@@ -34,7 +34,15 @@ class Node:
         self.j = torch.cat([lin['j'], pow['j']], dim=0)[best_i] if pow else lin['j'][best_i].item()
 
         self.cross = 'lin' if best_i < len(lin['mask']) else 'pow'
-        self.fn_in = (lambda x: x) if self.cross == 'lin' else (lambda x: torch.log(x))
+        if self.cross == 'lin':
+            self.fn_in_left = self.fn_in_right = lambda x: x
+        else:
+            # Same per-column shift training used before log() -- the fitted
+            # coef_/intercept_ are only valid against that shifted input.
+            shift_i = pow['shift'][self.i]
+            shift_j = pow['shift'][self.j]
+            self.fn_in_left = lambda x, s=shift_i: torch.log(x + s)
+            self.fn_in_right = lambda x, s=shift_j: torch.log(x + s)
         self.fn_out = (lambda x: x) if self.cross == 'lin' else (lambda x: torch.exp(x))
 
         if self.epoch > 0:
@@ -66,8 +74,8 @@ class Node:
         self.right_child = rchild
 
     def predict(self, x):
-        f1 = self.fn_in(self.left_child.predict(x))
-        f2 = self.fn_in(self.right_child.predict(x))
+        f1 = self.fn_in_left(self.left_child.predict(x))
+        f2 = self.fn_in_right(self.right_child.predict(x))
         y = self.coef_[0] * f1 + self.coef_[1] * f2 + self.intercept_
         return self.fn_out(y)
 
