@@ -92,39 +92,35 @@ class PairwiseLinearRegression:
         g = torch.zeros((p,), dtype=torch.float, device=self.device)
         sx = torch.zeros((p,), dtype=torch.float, device=self.device)
         sy = torch.zeros((1,), dtype=torch.float, device=self.device)
+        syy = torch.zeros((1,), dtype=torch.float, device=self.device)
 
         start = 0
         element_size = X.element_size()
         while start < n:
             # FIXME if no gpu -> no need to move to device, its already on ram. Use a view to the slice or something.
             batch_size = self._calculate_batch_size(element_size=element_size, dim=p)
-            Xb = X[start:start + batch_size].cuda(self.device, non_blocking=True)
-            yb = y[start:start + batch_size].cuda(self.device, non_blocking=True)
+            Xb = X[start:start + batch_size].to(self.device, non_blocking=True)
+            yb = y[start:start + batch_size].to(self.device, non_blocking=True)
 
             G += Xb.T @ Xb
             g += Xb.T @ yb
             sx += Xb.sum(0)
             sy += yb.sum()
+            syy += (yb * yb).sum()
 
             torch.cuda.empty_cache()
 
             start += batch_size
 
-        return G, g, sx, sy
-        
-    @ensure_y
-    @ensure_x
-    def fit(self, X, y):
-        n, p = X.shape
+        return G, g, sx, sy, syy
 
-        pairs = torch.tensor(list(combinations(range(p), 2)), device=X.device)
-
-        i = pairs[:, 0]
-        j = pairs[:, 1]
-        C = len(pairs)
-
-        G, g, sx, sy = self._incremental_gram_matrix(X, y)
-
+    def _build_pair_systems(self, i, j, n, G, g, sx, sy):
+        '''
+        Normal-equation blocks A, b for each pair z = [1, x_i, x_j]. Shared by
+        fit() (to solve beta) and the closed-form MSE (to score it) -- both
+        only need this and syy, never the (n, C) prediction matrix.
+        '''
+        C = len(i)
         A = torch.zeros((C, 3, 3), dtype=torch.float, device=self.device)
         A[:, 0, 0] = n
         A[:, 0, 1] = sx[i]
@@ -142,14 +138,64 @@ class PairwiseLinearRegression:
         b[:, 0] = sy
         b[:, 1] = g[i]
         b[:, 2] = g[j]
+        return A, b
+
+    def _mse_from_sufficient_stats(self, X, y):
+        '''
+        Per-pair MSE straight from the Gram statistics of (X, y), without ever
+        materializing the (n, C) prediction matrix predict() would need:
+
+            SSE = sum(y^2) - 2 * beta^T b + beta^T A beta
+
+        A and b are the same normal-equation blocks used to fit each pair;
+        syy = sum(y^2) is the only extra statistic. The subtraction is done
+        in float64 because syy and beta^T A beta are both O(n) while their
+        difference is O(n * mse), so float32 loses precision on large n.
+
+        Only valid for the plain (non pow_cross) linear family: the power
+        family's y-space error is exp() of the fit, which is not a quadratic
+        form in these statistics.
+        '''
+        n = X.shape[0]
+        G, g, sx, sy, syy = self._incremental_gram_matrix(X, y)
+        A, b = self._build_pair_systems(self.i, self.j, n, G, g, sx, sy)
+
+        A64 = A.to(torch.float64)
+        b64 = b.to(torch.float64)
+        betas = torch.cat([self.intercept_[:, None], self.coef_], dim=1).to(torch.float64)
+        syy64 = syy.to(torch.float64)
+
+        quad = (betas * torch.einsum("cij,cj->ci", A64, betas)).sum(dim=1)
+        cross = (betas * b64).sum(dim=1)
+        sse = syy64 - 2.0 * cross + quad
+
+        return (sse / n).clamp_min(0.0).float()
+
+    @ensure_y
+    @ensure_x
+    def fit(self, X, y):
+        n, p = X.shape
+
+        pairs = torch.tensor(list(combinations(range(p), 2)), device=X.device)
+
+        i = pairs[:, 0]
+        j = pairs[:, 1]
+        C = len(pairs)
+
+        G, g, sx, sy, _ = self._incremental_gram_matrix(X, y)
+
+        A, b = self._build_pair_systems(i, j, n, G, g, sx, sy)
 
         try:
-            betas, *_ = torch.linalg.lstsq(A, b)
-        except:
+            # gelsd (SVD-based) handles rank-deficient batches directly; the
+            # CPU default 'gelsy' hits a LAPACK argument bug on some torch
+            # builds for exactly the singular pairs this is meant to catch.
+            betas, *_ = torch.linalg.lstsq(A, b, driver='gelsd')
+        except Exception:
             print('WARNING: Singular matrix, adding small perturbation')
             I = torch.eye(3, device=A.device).unsqueeze(0).expand(A.shape[0], 3, 3)
             eps = 1e-6 * A.abs().mean(dim=(1,2), keepdim=True)
-            betas, *_ = torch.linalg.lstsq(A + eps * I, b)
+            betas, *_ = torch.linalg.lstsq(A + eps * I, b, driver='gelsd')
 
         self.coef_ = betas[:, [1, 2]].float()
         self.intercept_ = betas[:, 0].float()
@@ -160,26 +206,38 @@ class PairwiseLinearRegression:
         return self
 
     @ensure_x
-    def predict(self, X):
-        preds = torch.empty((X.shape[0], self.C), dtype=X.dtype)
+    def predict(self, X, mask=None):
+        '''
+        `mask` selects a subset of pairs (integer indices into the C fitted
+        pairs) to predict, in that order. Only those columns are computed --
+        the caller no longer has to materialize all C predictions just to
+        slice down to the few it actually keeps.
+        '''
+        idx_i = self.i if mask is None else self.i[mask]
+        idx_j = self.j if mask is None else self.j[mask]
+        intercept = self.intercept_ if mask is None else self.intercept_[mask]
+        coef = self.coef_ if mask is None else self.coef_[mask]
+        n_out = self.C if mask is None else len(mask)
+
+        preds = torch.empty((X.shape[0], n_out), dtype=X.dtype)
         element_size = X.element_size()
-        
+
         start = 0
         while start < X.shape[0]:
             Xb = X[
                 start:
-                start + (batch_size := self._calculate_batch_size(element_size=element_size, dim=self.C))
+                start + (batch_size := self._calculate_batch_size(element_size=element_size, dim=n_out))
             ].to(self.device)
 
             out = (
-                self.intercept_[None, :] +
-                Xb[:, self.i] * self.coef_[:, 0] + 
-                Xb[:, self.j] * self.coef_[:, 1]
+                intercept[None, :] +
+                Xb[:, idx_i] * coef[:, 0] +
+                Xb[:, idx_j] * coef[:, 1]
             )
 
             preds[start:start + batch_size] = out.cpu()
             start += batch_size
-            
+
             torch.cuda.empty_cache()
 
         return preds
@@ -189,6 +247,14 @@ class PairwiseLinearRegression:
     def evaluate(self, X, y, metrics=None, return_preds=False, pow_cross=False):
         if metrics is None:
             metrics = self.metrics
+
+        # Closed-form MSE from sufficient statistics, no (n, C) prediction
+        # matrix. Only valid for the plain linear family: pow_cross scores
+        # exp() of the fit against y, which the Gram statistics cannot
+        # reconstruct without a data pass -- see _mse_from_sufficient_stats.
+        if metrics == ["mse"] and not pow_cross and not return_preds:
+            return {"mse": self._mse_from_sufficient_stats(X, y)}
+
         res = {}
         y_pred = self.predict(X)
 
