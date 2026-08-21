@@ -18,6 +18,7 @@ class MSSP(MSSPPlot):
         diversity_ratio=0.75,
         dropna=True,
         pow_cross=True,
+        quad_cross=True,
         cv=None
     ):
         if not isinstance(n_best, int) or n_best <= 0:
@@ -39,6 +40,7 @@ class MSSP(MSSPPlot):
         self.diversity_ratio = diversity_ratio
         self.dropna = dropna
         self.pow_cross = pow_cross
+        self.quad_cross = quad_cross
         self.built = False
         self.cv = cv
 
@@ -64,15 +66,22 @@ class MSSP(MSSPPlot):
         return X, X_valid
 
 
-    def _on_epoch_end(self, mask, ep, pow_cross, shift=None):
+    def _on_epoch_end(self, fit, mask, ep, pow_cross, shift=None):
+        if pow_cross:
+            family = 'pow_cross_selection'
+        elif fit.quadratic:
+            family = 'quad_cross_selection'
+        else:
+            family = 'lin_cross_selection'
+
         msg = {
             'mask': mask.clone().cpu(),
             'epoch': ep,
-            'coef': self.ols.coef_[mask, :].clone().cpu(),
-            'intercept': self.ols.intercept_[mask].clone().cpu(),
-            'i': self.ols.i[mask].clone().cpu(),
-            'j': self.ols.j[mask].clone().cpu(),
-            'type': 'pow_cross_selection' if pow_cross else 'lin_cross_selection',
+            'coef': fit.coef_[mask, :].clone().cpu(),
+            'intercept': fit.intercept_[mask].clone().cpu(),
+            'i': fit.i[mask].clone().cpu(),
+            'j': fit.j[mask].clone().cpu(),
+            'type': family,
         }
         if shift is not None:
             msg['shift'] = shift.clone().cpu()
@@ -100,60 +109,110 @@ class MSSP(MSSPPlot):
         return torch.where(col_min > 0, torch.zeros_like(col_min), pad - col_min)
 
 
-    def _fit(self, X, y, X_valid, y_valid, ep, pow_cross=False, is_cv_fold=False, mask=None):
+    def _fit_group(self, X, y, X_valid, y_valid, ep, degrees, y_score=None, y_score_valid=None, pow_cross=False, is_cv_fold=False, masks=None):
+        '''
+        Fit, score and emit every family that shares one design.
+
+        A "group" is a set of families reading the same columns -- the raw
+        design carries lin and quad, the log design carries pow. Because the
+        statistics do not depend on which family consumes them, the whole
+        group costs one traversal to fit, one to score and one to emit, no
+        matter how many families it holds. Adding the quadratic family to the
+        raw group is therefore a few extra GEMMs, not a second pass over the
+        data.
+
+        Returns one (X, X_valid, scores) triple per entry of `degrees`.
+        '''
         shift = None
         if pow_cross:
             shift = self._log_shift(X, X_valid)
             X = torch.log(X + shift)
             if X_valid is not None:
                 X_valid = torch.log(X_valid + shift)
-            if is_cv_fold:
-                y = torch.log(y)
-                y_valid = torch.log(y_valid)
-        
-        self.ols.fit(X, y)
-        
-        if X_valid is not None: 
-            scores = self.ols.evaluate(X_valid, y_valid, pow_cross=pow_cross)
-        else:
-            scores = self.ols.evaluate(X, y, pow_cross=pow_cross)
+            # NOTE: y is already y_cross = log(y) for this family, on both the
+            # cv and non-cv paths. Logging again here gave log(log(y)), which
+            # is NaN wherever y < e and made every cv score non-finite.
 
-        if mask is None:
-            mask = self._get_index_mask(scores[self.loss_fn])
+        fits = self.ols.fit_families(X, y, degrees=degrees)
 
-        '''
-        Mask is an integer mask. Passed straight into predict() so only the
-        surviving columns are ever computed, instead of materializing all C
-        pairs and discarding most of them.
-        '''
-        X = self.ols.predict(X, mask=mask)
-
-        if X_valid is not None:
-            X_valid = self.ols.predict(X_valid, mask=mask)
+        score_X = X if X_valid is None else X_valid
+        # Every family is scored against the ORIGINAL y, so all of them share
+        # one yardstick and can compete directly. The power family is fitted
+        # on ln(y) but judged, like the rest, on how well exp() of that fit
+        # reproduces y.
+        score_y = (y if y_score is None else y_score) if X_valid is None else (
+            y_valid if y_score_valid is None else y_score_valid
+        )
 
         if pow_cross:
-            X = torch.exp(X)
+            # Needs a traversal -- see score_exp_families -- but folds the
+            # reduction into it, so no (n, C) matrix is ever built.
+            scores = self.ols.score_exp_families(score_X, score_y, fits)
+        elif self.loss_fn == 'mse':
+            # Fitted and scored in the same space, so the closed form applies.
+            scores = self.ols.score_families(score_X, score_y, fits)
+        else:
+            # The closed form only yields MSE; other metrics need predictions.
+            scores = [
+                self.ols.evaluate(score_X, score_y, fit=f)[self.loss_fn]
+                for f in fits
+            ]
+
+        if masks is None:
+            masks = [None] * len(fits)
+        masks = [
+            self._get_index_mask(sc) if m is None else m
+            for m, sc in zip(masks, scores)
+        ]
+
+        '''
+        Masks are integer masks, passed straight into predict so only the
+        surviving columns are ever computed -- and every family in the group
+        is emitted from the same row batch.
+        '''
+        specs = list(zip(fits, masks))
+        Xs = self.ols.predict_families(X, specs)
+        Xs_valid = (
+            [None] * len(fits) if X_valid is None
+            else self.ols.predict_families(X_valid, specs)
+        )
+
+        if pow_cross:
+            Xs = [torch.exp(x) for x in Xs]
             if X_valid is not None:
-                X_valid = torch.exp(X_valid)
-        
-        scores = scores[self.loss_fn]
+                Xs_valid = [torch.exp(x) for x in Xs_valid]
 
+        out = []
+        for fit, mask, sc, xf, xv in zip(fits, masks, scores, Xs, Xs_valid):
+            '''
+            If is a cv fold, all the scores are required + no _on_epoch_end
+            '''
+            if not is_cv_fold:
+                self._on_epoch_end(fit, mask, ep, pow_cross, shift)
+                sc = sc[mask]
+            out.append((xf, xv, sc))
 
-
-        '''
-        If is a cv fold, all the scores are required + no _on_epoch_end
-        '''
-        if not is_cv_fold:
-            self._on_epoch_end(mask, ep, pow_cross, shift)
-            scores = scores[mask]
-
-        return X, X_valid, scores
+        return out
 
 
     def _get_best_solutions(self, X, X_valid, scores, epoch):
+        '''
+        Pick the epoch's survivors from one pool.
+
+        Every family is scored as y-space MSE against the original target, so
+        all candidates are directly comparable and a single ranking is the
+        honest one -- whichever family actually fits better takes the slots.
+
+        Reserving a fixed share per family was tried and measured worse: it
+        caps a dominant family at its quota and backfills with weaker
+        candidates. On both quadratic and power-law test data, enabling the
+        power family under fixed quotas scored worse than disabling it
+        outright, which is the signature of dilution rather than of a family
+        that does not help.
+        '''
         mask = self._get_index_mask(scores.clone().cpu())
         self.register({
-            'mask': mask, 
+            'mask': mask,
             'epoch': epoch,
             'type': 'best_selection',
         })
@@ -162,10 +221,14 @@ class MSSP(MSSPPlot):
         return X[:, mask], X_valid
 
 
-    def _get_index_mask(self, scores):
+    def _get_index_mask(self, scores, n_best=None):
         '''
         Get ranks of scores low to high and sort scores.
+
+        `n_best` defaults to the full budget; callers selecting within one
+        family pass that family's share instead.
         '''
+        n_best = self.n_best if n_best is None else n_best
         indexes = torch.argsort(scores)
         scores = scores[indexes]
 
@@ -182,37 +245,88 @@ class MSSP(MSSPPlot):
         Mask the n_best for next generation. Introduce some randomness.
         Mask is an integer mask indicating the index of the element (it's not boolean)
         '''
-        mask = indexes[:int(self.n_best * (1 - self.diversity_ratio))]
-        indexes = indexes[int(self.n_best * (1 - self.diversity_ratio)):]
+        mask = indexes[:int(n_best * (1 - self.diversity_ratio))]
+        indexes = indexes[int(n_best * (1 - self.diversity_ratio)):]
         if indexes.shape[0] != 0:
-            mask_rand = indexes[torch.randperm(len(indexes))[:int(self.n_best * self.diversity_ratio)]]
+            mask_rand = indexes[torch.randperm(len(indexes))[:int(n_best * self.diversity_ratio)]]
             mask = torch.cat([mask, mask_rand])
         return mask
 
 
-    def compute_scores(self, X, X_valid, y, y_valid, y_cross, y_cross_valid, ep, is_cv_fold=False, mask=(None, None)):
+    def _family_groups(self):
         '''
-        Fitting all pairwise and getting the n_best + a portion of random candidates for each method (lin, pow).
-        '''
-        X_lin, X_lin_valid, scores_lin = self._fit(X, y, X_valid=X_valid, y_valid=y_valid, ep=ep, is_cv_fold=is_cv_fold, mask=mask[0])
-        if self.pow_cross:
-            X_pow, X_pow_valid, scores_pow = self._fit(X, y_cross, X_valid=X_valid, y_valid=y_cross_valid, ep=ep, pow_cross=True, is_cv_fold=is_cv_fold, mask=mask[1])
+        Families that share a design, grouped so each group costs one
+        traversal regardless of how many families it holds. Each entry is
+        (degrees, pow_cross), where `degrees` lists the quadratic flag per
+        family.
 
+        'quad' fits the full quadratic surface over a pair. It strictly
+        contains 'lin', which is kept anyway: composing quadratics doubles
+        polynomial degree every epoch, so the linear family is what lets the
+        search decline to escalate. Sharing the raw design's statistics is
+        what makes carrying both genuinely cheap.
+
+        Flattened, this order is how candidates are concatenated, and
+        ModelGraph reconstructs a model by locating an index in that same
+        concatenation -- so appending is safe, reordering is not.
+        '''
+        degrees = [False] + ([True] if self.quad_cross else [])
+        groups = [(degrees, False)]
+        if self.pow_cross:
+            groups.append(([False], True))
+        return groups
+
+
+    def _families(self):
+        '''Groups flattened to one entry per family, in concatenation order.'''
+        return [
+            {'pow_cross': pow_cross, 'quadratic': q}
+            for degrees, pow_cross in self._family_groups()
+            for q in degrees
+        ]
+
+
+    def compute_scores(self, X, X_valid, y, y_valid, y_cross, y_cross_valid, ep, is_cv_fold=False, mask=None):
+        '''
+        Fitting all pairwise and getting the n_best + a portion of random candidates for each family.
+        '''
+        fitted = []
+        taken = 0
+        for degrees, pow_cross in self._family_groups():
+            target = y_cross if pow_cross else y
+            target_valid = y_cross_valid if pow_cross else y_valid
+            masks = None if mask is None else list(mask[taken:taken + len(degrees)])
+            fitted.extend(self._fit_group(
+                X, target,
+                X_valid=X_valid, y_valid=target_valid, ep=ep,
+                degrees=degrees,
+                # The raw y, for scoring, regardless of what the family fits.
+                y_score=y, y_score_valid=y_valid,
+                pow_cross=pow_cross,
+                is_cv_fold=is_cv_fold, masks=masks,
+            ))
+            taken += len(degrees)
 
         '''
         Getting n_best + a portion of random candidates from the overall population.
         '''
-        scores, X, X_valid = scores_lin, X_lin, X_lin_valid
-        if self.pow_cross:
-            scores = torch.cat([scores_lin, scores_pow])
+        # Where each family's block starts in the concatenation. Families can
+        # end up with different widths -- _get_index_mask truncates at the
+        # first non-finite score -- so the split points have to be recorded
+        # rather than assumed uniform.
+        self._score_widths = [s.shape[0] for _, _, s in fitted]
 
-            if is_cv_fold: #used inside cv
-                return scores
+        scores = torch.cat([s for _, _, s in fitted])
 
-            X = torch.cat([X_lin, X_pow], dim=1)
-            if X_valid is not None:
-                X_valid = torch.cat([X_lin_valid, X_pow_valid], dim=1)
-        
+        if is_cv_fold: #used inside cv
+            return scores
+
+        X = torch.cat([x for x, _, _ in fitted], dim=1)
+        X_valid = (
+            None if X_valid is None
+            else torch.cat([xv for _, xv, _ in fitted], dim=1)
+        )
+
         return scores, X, X_valid
     
     
@@ -230,19 +344,28 @@ class MSSP(MSSPPlot):
     def _get_cv_scores(self, X, y, y_cross, ep):
         scores = []
         for i_tr, i_va in self._cv_folds(X.shape[0]):
-            score = self.compute_scores(X[i_tr], X[i_va], y[i_tr], y[i_va], y_cross[i_tr], y_cross[i_va], ep, is_cv_fold=True)
+            # y_cross is None whenever pow_cross is off; only the power family
+            # reads it, so it stays None rather than being indexed.
+            yc_tr = None if y_cross is None else y_cross[i_tr]
+            yc_va = None if y_cross is None else y_cross[i_va]
+            score = self.compute_scores(X[i_tr], X[i_va], y[i_tr], y[i_va], yc_tr, yc_va, ep, is_cv_fold=True)
             scores.append(score)
         return torch.stack(scores, dim=0).mean(dim=0)
 
 
     def _get_cv_masks(self, scores):
-        if self.pow_cross:
-            s_lin, s_pow = scores[:scores.shape[0] //2], scores[scores.shape[0] //2:]
-            mask_lin = self._get_index_mask(s_lin.clone().cpu())
-            mask_pow = self._get_index_mask(s_pow.clone().cpu())
-            return mask_lin, mask_pow, torch.cat([s_lin[mask_lin], s_pow[mask_pow]])
-        mask_lin = self._get_index_mask(scores.clone().cpu())
-        return mask_lin, None, scores[mask_lin]
+        '''
+        compute_scores concatenates one equal-length score block per family,
+        so the CV scores split evenly back into those blocks. Each family is
+        ranked against itself -- selecting across the concatenation would let
+        one family's scale crowd the others out.
+        '''
+        n_families = len(self._families())
+        blocks = scores.chunk(n_families)
+
+        masks = [self._get_index_mask(s.clone().cpu()) for s in blocks]
+        selected = torch.cat([s[m] for s, m in zip(blocks, masks)])
+        return masks, selected
 
 
     @ensure_y
@@ -278,8 +401,8 @@ class MSSP(MSSPPlot):
 
             if self.cv:
                 scores = self._get_cv_scores(X, y, y_cross, ep)
-                mask_lin, mask_pow, scores = self._get_cv_masks(scores)
-                _, X, X_valid = self.compute_scores(X, X_valid, y, y_valid, y_cross, y_cross_valid, ep, mask=(mask_lin, mask_pow))
+                masks, scores = self._get_cv_masks(scores)
+                _, X, X_valid = self.compute_scores(X, X_valid, y, y_valid, y_cross, y_cross_valid, ep, mask=masks)
             else:
                 scores, X, X_valid = self.compute_scores(X, X_valid, y, y_valid, y_cross, y_cross_valid, ep)
 
