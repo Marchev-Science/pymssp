@@ -190,17 +190,20 @@ class PairwiseLinearRegression:
             # gelsd (SVD-based) handles rank-deficient batches directly; the
             # CPU default 'gelsy' hits a LAPACK argument bug on some torch
             # builds for exactly the singular pairs this is meant to catch.
-            betas, *_ = torch.linalg.lstsq(A, b, driver='gelsd')
+            # CUDA only supports 'gels', so use driver=None (defaults to gels on CUDA).
+            driver = 'gelsd' if A.device.type == 'cpu' else None
+            betas, *_ = torch.linalg.lstsq(A, b, driver=driver)
         except Exception:
             print('WARNING: Singular matrix, adding small perturbation')
             I = torch.eye(3, device=A.device).unsqueeze(0).expand(A.shape[0], 3, 3)
             eps = 1e-6 * A.abs().mean(dim=(1,2), keepdim=True)
-            betas, *_ = torch.linalg.lstsq(A + eps * I, b, driver='gelsd')
+            driver = 'gelsd' if A.device.type == 'cpu' else None
+            betas, *_ = torch.linalg.lstsq(A + eps * I, b, driver=driver)
 
         self.coef_ = betas[:, [1, 2]].float()
         self.intercept_ = betas[:, 0].float()
-        self.i = i
-        self.j = j
+        self.i = i.cpu()
+        self.j = j.cpu()
         self.C = C
 
         return self
@@ -248,10 +251,6 @@ class PairwiseLinearRegression:
         if metrics is None:
             metrics = self.metrics
 
-        # Closed-form MSE from sufficient statistics, no (n, C) prediction
-        # matrix. Only valid for the plain linear family: pow_cross scores
-        # exp() of the fit against y, which the Gram statistics cannot
-        # reconstruct without a data pass -- see _mse_from_sufficient_stats.
         if metrics == ["mse"] and not pow_cross and not return_preds:
             return {"mse": self._mse_from_sufficient_stats(X, y)}
 

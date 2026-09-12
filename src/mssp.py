@@ -17,7 +17,7 @@ class MSSP(MSSPPlot):
         allow_diversity=True,
         diversity_ratio=0.75,
         dropna=True,
-        pow_cross=True,
+        pow_cross=False,
         cv=None
     ):
         if not isinstance(n_best, int) or n_best <= 0:
@@ -119,7 +119,7 @@ class MSSP(MSSPPlot):
             scores = self.ols.evaluate(X, y, pow_cross=pow_cross)
 
         if mask is None:
-            mask = self._get_index_mask(scores[self.loss_fn])
+            mask = self._get_index_mask(scores[self.loss_fn]).cpu()
 
         '''
         Mask is an integer mask. Passed straight into predict() so only the
@@ -204,7 +204,7 @@ class MSSP(MSSPPlot):
         '''
         scores, X, X_valid = scores_lin, X_lin, X_lin_valid
         if self.pow_cross:
-            scores = torch.cat([scores_lin, scores_pow])
+            scores = torch.cat([scores_lin.cpu(), scores_pow.cpu()])
 
             if is_cv_fold: #used inside cv
                 return scores
