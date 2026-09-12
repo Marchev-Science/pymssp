@@ -88,19 +88,21 @@ class PairwiseLinearRegression:
     def _incremental_gram_matrix(self, X, y):
         n, p = X.shape
 
-        G = torch.zeros((p, p), dtype=torch.float, device=self.device)
-        g = torch.zeros((p,), dtype=torch.float, device=self.device)
-        sx = torch.zeros((p,), dtype=torch.float, device=self.device)
-        sy = torch.zeros((1,), dtype=torch.float, device=self.device)
-        syy = torch.zeros((1,), dtype=torch.float, device=self.device)
+        # float64: near-duplicate columns fit coefficients ~1e4 of opposite
+        # sign, so beta^T A beta cancels by ~7 digits -- all of float32.
+        G = torch.zeros((p, p), dtype=torch.float64, device=self.device)
+        g = torch.zeros((p,), dtype=torch.float64, device=self.device)
+        sx = torch.zeros((p,), dtype=torch.float64, device=self.device)
+        sy = torch.zeros((1,), dtype=torch.float64, device=self.device)
+        syy = torch.zeros((1,), dtype=torch.float64, device=self.device)
 
         start = 0
         element_size = X.element_size()
         while start < n:
             # FIXME if no gpu -> no need to move to device, its already on ram. Use a view to the slice or something.
             batch_size = self._calculate_batch_size(element_size=element_size, dim=p)
-            Xb = X[start:start + batch_size].to(self.device, non_blocking=True)
-            yb = y[start:start + batch_size].to(self.device, non_blocking=True)
+            Xb = X[start:start + batch_size].to(self.device, non_blocking=True).double()
+            yb = y[start:start + batch_size].to(self.device, non_blocking=True).double()
 
             G += Xb.T @ Xb
             g += Xb.T @ yb
@@ -121,7 +123,7 @@ class PairwiseLinearRegression:
         only need this and syy, never the (n, C) prediction matrix.
         '''
         C = len(i)
-        A = torch.zeros((C, 3, 3), dtype=torch.float, device=self.device)
+        A = torch.zeros((C, 3, 3), dtype=G.dtype, device=self.device)
         A[:, 0, 0] = n
         A[:, 0, 1] = sx[i]
         A[:, 0, 2] = sx[j]
@@ -134,7 +136,7 @@ class PairwiseLinearRegression:
         A[:, 2, 1] = G[j, i]
         A[:, 2, 2] = G[j, j]
 
-        b = torch.zeros((C, 3), dtype=torch.float, device=self.device)
+        b = torch.zeros((C, 3), dtype=G.dtype, device=self.device)
         b[:, 0] = sy
         b[:, 1] = g[i]
         b[:, 2] = g[j]
@@ -142,34 +144,22 @@ class PairwiseLinearRegression:
 
     def _mse_from_sufficient_stats(self, X, y):
         '''
-        Per-pair MSE straight from the Gram statistics of (X, y), without ever
-        materializing the (n, C) prediction matrix predict() would need:
-
-            SSE = sum(y^2) - 2 * beta^T b + beta^T A beta
-
-        A and b are the same normal-equation blocks used to fit each pair;
-        syy = sum(y^2) is the only extra statistic. The subtraction is done
-        in float64 because syy and beta^T A beta are both O(n) while their
-        difference is O(n * mse), so float32 loses precision on large n.
-
         Only valid for the plain (non pow_cross) linear family: the power
-        family's y-space error is exp() of the fit, which is not a quadratic
-        form in these statistics.
+        family's y-space error is exp() of the fit, not a quadratic form.
         '''
         n = X.shape[0]
         G, g, sx, sy, syy = self._incremental_gram_matrix(X, y)
         A, b = self._build_pair_systems(self.i, self.j, n, G, g, sx, sy)
 
-        A64 = A.to(torch.float64)
-        b64 = b.to(torch.float64)
-        betas = torch.cat([self.intercept_[:, None], self.coef_], dim=1).to(torch.float64)
-        syy64 = syy.to(torch.float64)
+        betas = torch.cat([self.intercept_[:, None], self.coef_], dim=1).to(A.dtype)
 
-        quad = (betas * torch.einsum("cij,cj->ci", A64, betas)).sum(dim=1)
-        cross = (betas * b64).sum(dim=1)
-        sse = syy64 - 2.0 * cross + quad
+        quad = (betas * torch.einsum("cij,cj->ci", A, betas)).sum(dim=1)
+        cross = (betas * b).sum(dim=1)
+        sse = syy - 2.0 * cross + quad
 
-        return (sse / n).clamp_min(0.0).float()
+        # SSE < 0 can only be cancellation error. inf, not 0: clamping to 0
+        # hands the pair a perfect score and _get_index_mask then picks it.
+        return torch.where(sse < 0, torch.inf, sse / n).float()
 
     @ensure_y
     @ensure_x
