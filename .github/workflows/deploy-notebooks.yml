@@ -31,18 +31,22 @@ jobs:
           python -m pip install --upgrade pip
           pip install nbconvert
 
-      - name: Build site and convert notebooks
+      - name: Render Pages with Jekyll
+        uses: actions/jekyll-build-pages@v1
+        with:
+          source: .
+          destination: ./_site
+
+      - name: Convert notebooks
         run: |
-          mkdir -p _site
-          # Copy all existing files except .ipynb, .git, .github, and _site
-          rsync -av --exclude='_site' --exclude='.git' --exclude='.github' --exclude='*.ipynb' ./ _site/
-          
-          # Find all .ipynb files and convert them to .html inside _site/
           find . -path ./_site -prune -o -name "*.ipynb" -print0 | while IFS= read -r -d '' file; do
             out_dir="_site/$(dirname "$file")"
             mkdir -p "$out_dir"
             jupyter nbconvert --to html "$file" --output-dir="$out_dir"
           done
+
+      - name: Check homepage
+        run: test -s _site/index.html
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
