@@ -8,7 +8,7 @@ Run notebooks from inside the `demos/` directory; `X_ep0.pt` and `y_ep0.pt` are 
 
 ## Notebooks
 
-### `demo_1.ipynb` — Core MSSP loop
+### [demo_1.ipynb — Core MSSP loop](https://nbviewer.org/github/Marchev-Science/pymssp/blob/main/demos/demo_1.ipynb)
 
 Implements the MSSP training epoch from scratch:
 
@@ -22,7 +22,7 @@ This notebook is the conceptual foundation for `src/mssp.py`.
 
 ---
 
-### `demo_2.ipynb` — Vectorised OLS
+### [demo_2.ipynb — Vectorised OLS](https://nbviewer.org/github/Marchev-Science/pymssp/blob/main/demos/demo_2.ipynb)
 
 Demonstrates the transition from a Python loop to a fully vectorised pairwise OLS:
 
@@ -35,7 +35,7 @@ The final vectorised design is the basis of `src/ols.py PairwiseLinearRegression
 
 ---
 
-### `demo_3.ipynb` — GPU acceleration & VRAM overflow
+### [demo_3.ipynb — GPU acceleration & VRAM overflow](https://nbviewer.org/github/Marchev-Science/pymssp/blob/main/demos/demo_3.ipynb)
 
 Benchmarks CPU vs GPU for the vectorised pairwise OLS and solves the VRAM overflow problem:
 
