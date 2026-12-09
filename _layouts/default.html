@@ -8,6 +8,15 @@
     {% seo %}
 
     <link rel="stylesheet" href="{{ '/assets/css/style.css?v=' | append: site.github.build_revision | relative_url }}">
+    <style>
+      header .site-logo {
+        display: block;
+        width: auto;
+        max-width: 140px;
+        max-height: 140px;
+        margin: 0 auto;
+      }
+    </style>
   </head>
   <body>
     <div class="wrapper">
@@ -15,7 +24,7 @@
         <h1><a href="{{ '/' | relative_url }}">{{ site.title | default: site.github.repository_name }}</a></h1>
 
         {% if site.logo %}
-          <img src="{{ site.logo | relative_url }}" alt="Logo">
+          <img class="site-logo" src="{{ site.logo | relative_url }}" alt="Logo">
         {% endif %}
 
         <p>{{ site.description | default: site.github.project_tagline }}</p>
@@ -25,6 +34,14 @@
           <a href="https://github.com/angel-marchev">Angel Marchev, Jr.</a><br>
           <a href="https://github.com/darinv">Darin Ivanov</a>
         </p>
+
+        <p>
+          <strong>Publisher</strong><br>
+          Eudaimonia Production Ltd.<br>
+          Sofia, Bulgaria
+        </p>
+
+        <p id="release-year" aria-live="polite"><strong>Release year</strong><br>Loading…</p>
 
         {% if site.github.is_project_page %}
           <p class="view"><a href="{{ site.github.repository_url }}">View the Project on GitHub <small>{{ site.github.repository_nwo }}</small></a></p>
@@ -46,6 +63,26 @@
         <p><small>Hosted on GitHub Pages &mdash; Theme by <a href="https://github.com/orderedlist">orderedlist</a></small></p>
       </footer>
     </div>
+    <script>
+      fetch('https://api.github.com/repos/Marchev-Science/pymssp/releases/latest')
+        .then(function (response) {
+          if (response.status === 404) return null;
+          if (!response.ok) throw new Error('Release lookup failed');
+          return response.json();
+        })
+        .then(function (release) {
+          var yearElement = document.getElementById('release-year');
+          if (!release || !release.published_at) {
+            yearElement.innerHTML = '<strong>Release year</strong><br>Awaiting first release';
+            return;
+          }
+          var year = new Date(release.published_at).getUTCFullYear();
+          yearElement.innerHTML = '<strong>Release year</strong><br>' + year;
+        })
+        .catch(function () {
+          document.getElementById('release-year').innerHTML = '<strong>Release year</strong><br>Unavailable';
+        });
+    </script>
     <script src="{{ '/assets/js/scale.fix.js' | relative_url }}"></script>
   </body>
 </html>
