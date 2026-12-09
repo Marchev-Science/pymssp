@@ -9,6 +9,13 @@
 
     <link rel="stylesheet" href="{{ '/assets/css/style.css?v=' | append: site.github.build_revision | relative_url }}">
     <style>
+      header {
+        max-height: calc(100vh - 40px);
+        overflow-y: auto;
+        box-sizing: border-box;
+        padding-bottom: 12px;
+      }
+
       header .site-logo {
         display: block;
         width: auto;
@@ -83,13 +90,6 @@
       <section>
         {{ content }}
       </section>
-
-      <footer>
-        {% if site.github.is_project_page %}
-          <p>This project is maintained by <a href="{{ site.github.owner_url }}">{{ site.github.owner_name }}</a></p>
-        {% endif %}
-        <p><small>Hosted on GitHub Pages &mdash; Theme by <a href="https://github.com/orderedlist">orderedlist</a></small></p>
-      </footer>
     </div>
     <script>
       fetch('https://api.github.com/repos/Marchev-Science/pymssp/releases/latest')
