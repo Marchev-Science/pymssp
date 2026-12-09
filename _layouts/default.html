@@ -15,7 +15,6 @@
         box-sizing: border-box;
         padding-bottom: 12px;
       }
-
       header .site-logo {
         display: block;
         width: auto;
@@ -23,73 +22,56 @@
         max-height: 100px;
         margin: 0 auto;
       }
-
       .site-navigation {
         margin: 1.5em 0;
         padding: 1em 0;
         border-top: 1px solid #e5e5e5;
         border-bottom: 1px solid #e5e5e5;
       }
-
       .site-navigation ul {
         margin: 0;
         padding: 0;
         list-style: none;
       }
-
-      .site-navigation li {
-        margin: 0.4em 0;
-      }
+      .site-navigation li { margin: 0.4em 0; }
     </style>
   </head>
   <body>
     <div class="wrapper">
       <header>
         <h1><a href="{{ '/' | relative_url }}">{{ site.title | default: site.github.repository_name }}</a></h1>
-
         {% if site.logo %}
           <img class="site-logo" src="{{ site.logo | relative_url }}" alt="Logo">
         {% endif %}
-
         <p>{{ site.description | default: site.github.project_tagline }}</p>
-
         <p>
           <strong>Authors</strong><br>
           <a href="https://github.com/angel-marchev">Angel Marchev, Jr.</a><br>
           <a href="https://github.com/darinvi">Darin Ivanov</a>
         </p>
-
         <p>
           <strong>Publisher</strong><br>
           Eudaimonia Production Ltd.<br>
           Sofia, Bulgaria
         </p>
-
         <p id="release-year" aria-live="polite"><strong>Release year</strong><br>Loading…</p>
 
         <nav class="site-navigation" aria-label="Site navigation">
           <strong>Pages</strong>
           <ul>
             <li><a href="{{ '/' | relative_url }}">Home</a></li>
-            <li><a href="{{ '/benchmarks/README.html' | relative_url }}">Benchmarks</a></li>
-            <li><a href="{{ '/demos/README.html' | relative_url }}">Demos</a></li>
-            <li><a href="{{ '/matlab-code/README.html' | relative_url }}">MATLAB Reference</a></li>
-            <li><a href="{{ '/src/README.html' | relative_url }}">Source Library</a></li>
+            <li><a href="{{ '/benchmarks/' | relative_url }}">Benchmarks</a></li>
+            <li><a href="{{ '/demos/' | relative_url }}">Demos</a></li>
+            <li><a href="{{ '/matlab-code/' | relative_url }}">MATLAB Reference</a></li>
+            <li><a href="{{ '/src/' | relative_url }}">Source Library</a></li>
           </ul>
         </nav>
 
         {% if site.github.is_project_page %}
           <p class="view"><a href="{{ site.github.repository_url }}">View the Project on GitHub <small>{{ site.github.repository_nwo }}</small></a></p>
         {% endif %}
-
-        {% if site.github.is_user_page %}
-          <p class="view"><a href="{{ site.github.owner_url }}">View My GitHub Profile</a></p>
-        {% endif %}
       </header>
-
-      <section>
-        {{ content }}
-      </section>
+      <section>{{ content }}</section>
     </div>
     <script>
       fetch('https://api.github.com/repos/Marchev-Science/pymssp/releases/latest')
@@ -104,8 +86,7 @@
             yearElement.innerHTML = '<strong>Release year</strong><br>Awaiting first release';
             return;
           }
-          var year = new Date(release.published_at).getUTCFullYear();
-          yearElement.innerHTML = '<strong>Release year</strong><br>' + year;
+          yearElement.innerHTML = '<strong>Release year</strong><br>' + new Date(release.published_at).getUTCFullYear();
         })
         .catch(function () {
           document.getElementById('release-year').innerHTML = '<strong>Release year</strong><br>Unavailable';
