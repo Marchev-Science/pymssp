@@ -1,7 +1,10 @@
+url: "https://marchev-science.github.io"
+baseurl: "/pymssp"
+
 title: pyMSSP
 description: Self-organizing symbolic regression in PyTorch.
 theme: jekyll-theme-minimal
 remote_theme: pages-themes/minimal@v0.2.0
-logo: pyMSSP.png
+logo: /pyMSSP.png
 plugins:
   - jekyll-remote-theme
