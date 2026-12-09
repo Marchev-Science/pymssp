@@ -2,6 +2,8 @@
 
 # pyMSSP
 
+[![Zenodo DOI: 10.5281/zenodo.25024015](https://zenodo.org/badge/DOI/10.5281/zenodo.25024015.svg)](https://doi.org/10.5281/zenodo.25024015)
+
 **pyMSSP** is a PyTorch-based implementation of a self-organizing, evolutionary symbolic regression framework inspired by the Group Method of Data Handling (GMDH). It iteratively combines pairs of features through pairwise linear regression, applying a library of nonlinear primitive transformations at each epoch to discover compact, interpretable predictive formulas.
 
 ---
