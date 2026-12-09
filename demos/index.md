@@ -10,6 +10,6 @@ permalink: /demos/
 
 View each notebook rendered in your browser:
 
-- [Demo 1 — Core MSSP loop](https://nbviewer.org/github/Marchev-Science/pymssp/blob/main/demos/demo_1.ipynb)
-- [Demo 2 — Vectorised OLS](https://nbviewer.org/github/Marchev-Science/pymssp/blob/main/demos/demo_2.ipynb)
-- [Demo 3 — GPU acceleration and VRAM overflow](https://nbviewer.org/github/Marchev-Science/pymssp/blob/main/demos/demo_3.ipynb)
+- [Demo 1 — Core MSSP loop](demo_1.html)
+- [Demo 2 — Vectorised OLS](demo_2.html)
+- [Demo 3 — GPU acceleration and VRAM overflow](demo_3.html)

@@ -1,0 +1,9 @@
+---
+layout: default
+---
+{% assign filename = page.name | remove: '.html' %}
+{% assign export_url = filename | append: '.html' | prepend: 'notebook-exports/' %}
+<h2>{{ filename | replace: '_', ' ' | capitalize | escape }}</h2>
+<p><a href="{{ export_url | escape }}">Open notebook at full width</a></p>
+<iframe src="{{ export_url | escape }}" title="{{ filename | escape }} notebook"
+        style="display:block;width:100%;height:80vh;border:0"></iframe>
