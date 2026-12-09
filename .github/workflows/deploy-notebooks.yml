@@ -39,6 +39,7 @@ jobs:
 
       - name: Convert notebooks
         run: |
+          sudo chown -R "$(id -u):$(id -g)" _site
           find . -path ./_site -prune -o -name "*.ipynb" -print0 | while IFS= read -r -d '' file; do
             out_dir="_site/$(dirname "$file")"
             mkdir -p "$out_dir"
