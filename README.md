@@ -1,4 +1,4 @@
-<img src="pyMSSP.png" alt="pyMSSP" width="120"/>
+<!--<img src="pyMSSP.png" alt="pyMSSP" width="120"/>-->
 
 # pyMSSP
 
